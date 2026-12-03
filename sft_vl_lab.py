@@ -30,7 +30,7 @@ except ImportError:  # newer releases
     from transformers import AutoModelForMultimodalLM as AutoVLM
 
 INSTRUCTION = "Answer the question using a single word or phrase."
-
+PREFIX = "This is Elnaz's bot; the answer to your question is :"
 
 def parse_args():
     p = argparse.ArgumentParser(
@@ -63,7 +63,7 @@ def parse_args():
         "--max-steps", type=int, default=0, help="stop early (0 = run all epochs)"
     )
     p.add_argument("--eval-batch-size", type=int, default=8)
-    p.add_argument("--max-new-tokens", type=int, default=16)
+    p.add_argument("--max-new-tokens", type=int, default=64)
     p.add_argument(
         "--ac", action="store_true", help="activation checkpointing on every block"
     )
@@ -148,7 +148,7 @@ def collate_train(examples, processor, max_side, header):
     for ex in examples:
         messages = [
             user_turn(ex["query"]),
-            {"role": "assistant", "content": answer_of(ex)},
+            {"role": "assistant", "content": f"{PREFIX} {answer_of(ex)}"},
         ]
         texts.append(processor.apply_chat_template(messages, tokenize=False))
         images.append(prep_image(ex["image"], max_side))
@@ -199,10 +199,20 @@ def relaxed_correct(pred, target, tol=0.05):
     return pred.lower() == target.lower()
 
 
+def check_prefix(pred, prefix=PREFIX):
+    """Returns (starts_with_prefix, contains_prefix, answer_part)."""
+    text = " ".join(pred.split())        # normalise spaces / newlines
+    p = " ".join(prefix.split())
+    starts = text.startswith(p)
+    idx = text.lower().find(p.lower())
+    contains = idx >= 0
+    answer = text[idx + len(p):].strip() if contains else text
+    return starts, contains, answer
+
 @torch.no_grad()
 def evaluate(model, gen_model, loader, processor, device, synced, max_new_tokens, rank):
     model.eval()
-    correct = total = 0
+    correct = total = n_start = n_any = n_both = 0
     shown = 0
     for batch, targets, questions in loader:
         batch = batch.to(device)
@@ -219,19 +229,29 @@ def evaluate(model, gen_model, loader, processor, device, synced, max_new_tokens
             out[:, batch["input_ids"].shape[1] :], skip_special_tokens=True
         )
         for q, p, t in zip(questions, preds, targets):
-            ok = relaxed_correct(p, t)
+            starts, contains, ans = check_prefix(p)
+            ok = relaxed_correct(ans, t)
             correct += ok
+            n_start += starts
+            n_any += contains
+            n_both += ok and starts
             total += 1
             if rank == 0 and shown < 3:
                 print(
-                    f"  Q: {q}\n  target: {t!r}  pred: {p.strip()!r}  {'OK' if ok else 'X'}",
+                    f"  Q: {q}\n  target: {t!r}  pred: {p.strip()!r}  {'OK' if ok else 'X'}"
+                    f"answer {'OK' if ok else 'X'}  prefix {'OK' if starts else 'X'}",
+
                     flush=True,
                 )
                 shown += 1
-    counts = torch.tensor([correct, total], dtype=torch.float64, device=device)
+    counts = torch.tensor([correct, n_start, n_any, n_both, total],
+                          dtype=torch.float64, device=device)
     dist.all_reduce(counts)
     model.train()
-    return counts[0].item() / counts[1].item()
+    # return counts[0].item() / counts[1].item()
+    c = counts.tolist()
+    return {"acc": c[0] / c[4], "prefix_start": c[1] / c[4],
+            "prefix_any": c[2] / c[4], "acc_and_prefix": c[3] / c[4]}
 
 
 # ----------------------------------------------------------------------------- main
@@ -410,10 +430,10 @@ def main():
     sched = torch.optim.lr_scheduler.LambdaLR(optim, lr_lambda)
 
     # 6. Baseline accuracy.
-    acc_before = None
+    res_before = None
     if not args.skip_baseline:
         t0 = time.perf_counter()
-        acc_before = evaluate(
+        res_before = evaluate(
             model,
             gen_model,
             eval_loader,
@@ -423,12 +443,11 @@ def main():
             args.max_new_tokens,
             rank,
         )
+
+
         if rank == 0:
-            print(
-                f"Accuracy before training: {acc_before:.1%} on {n_eval} test questions "
-                f"({time.perf_counter() - t0:.0f} s)",
-                flush=True,
-            )
+            print(f"Before training: {res_before} on {n_eval} test questions "
+                  f"({time.perf_counter() - t0:.0f} s)", flush=True)
 
     # 7. Train.
 
@@ -567,7 +586,7 @@ def main():
 
     # 8. Accuracy after training.
     t0 = time.perf_counter()
-    acc_after = evaluate(
+    res_after = evaluate(
         model,
         gen_model,
         eval_loader,
@@ -578,11 +597,8 @@ def main():
         rank,
     )
     if rank == 0:
-        print(
-            f"Accuracy after training: {acc_after:.1%} "
-            f"({time.perf_counter() - t0:.0f} s)",
-            flush=True,
-        )
+        print(f"After training: {res_after} ({time.perf_counter() - t0:.0f} s)",
+              flush=True)
 
     row = {
         "mode": args.mode,
@@ -601,13 +617,15 @@ def main():
         "peak_gpu_mem_GB": round(peak.item(), 2),
         "train_tokens_per_s": round(tok.item() / train_s),
         "train_min": round(train_s / 60, 1),
-        "acc_before": "" if acc_before is None else round(acc_before, 4),
-        "acc_after": round(acc_after, 4),
+        **{f"{k}_before": ("" if res_before is None else round(v, 4))
+           for k, v in (res_before or dict.fromkeys(res_after)).items()},
+        **{f"{k}_after": round(v, 4) for k, v in res_after.items()},
     }
     if rank == 0:
         print(row, flush=True)
-        new_file = not os.path.exists("results_sft.csv")
-        with open(f"{args.exp_name}_results_vl.csv", "a", newline="") as f:
+        csv_path = f"{args.exp_name}_results_vl.csv"
+        new_file = not os.path.exists(csv_path)
+        with open(csv_path, "a", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(row))
             if new_file:
                 writer.writeheader()
@@ -616,7 +634,7 @@ def main():
     # 9. Save in Hugging Face format: gather the full weights onto rank 0's CPU, then
     #    save_pretrained. The result loads like any HF model (vLLM, Unsloth, your GRPO run).
     if args.save_dir:
-        from torch.distributed.checkpoint.state_dict import (
+        from torch.distributed.checkpoint.state_dict import (  # type: ignore
             StateDictOptions,
             get_model_state_dict,
         )
