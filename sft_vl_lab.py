@@ -238,8 +238,8 @@ def evaluate(model, gen_model, loader, processor, device, synced, max_new_tokens
             total += 1
             if rank == 0 and shown < 3:
                 print(
-                    f"  Q: {q}\n  target: {t!r}  pred: {p.strip()!r}  {'OK' if ok else 'X'}"
-                    f"answer {'OK' if ok else 'X'}  prefix {'OK' if starts else 'X'}",
+                    f"  Q: {q}\n  target: {t!r}  pred: {p.strip()!r}  {'OK' if ok else 'X'} "
+                    f"  answer {'OK' if ok else 'X'}  prefix {'OK' if starts else 'X'}",
 
                     flush=True,
                 )
@@ -389,7 +389,7 @@ def main():
         batch_size=args.batch_size,
         sampler=sampler,
         drop_last=True,
-        num_workers=2,
+        num_workers=16,
         collate_fn=functools.partial(
             collate_train, processor=processor, max_side=args.image_size, header=header
         ),
@@ -400,7 +400,7 @@ def main():
     eval_loader = DataLoader(
         Subset(eval_ds, list(range(rank, n_eval, world))),
         batch_size=args.eval_batch_size,
-        num_workers=2,
+        num_workers=16,
         collate_fn=functools.partial(
             collate_eval, processor=processor, max_side=args.image_size
         ),
@@ -632,7 +632,7 @@ def main():
             writer.writerow(row)
 
     # 9. Save in Hugging Face format: gather the full weights onto rank 0's CPU, then
-    #    save_pretrained. The result loads like any HF model (vLLM, Unsloth, your GRPO run).
+    #    save_pretrained. The result loads like any HF model (vLLM, Unsloth, GRPO run).
     if args.save_dir:
         from torch.distributed.checkpoint.state_dict import (  # type: ignore
             StateDictOptions,
@@ -646,8 +646,9 @@ def main():
             gen_model.save_pretrained(args.save_dir, state_dict=state)
             processor.save_pretrained(args.save_dir)
             print(f"Saved to {args.save_dir}", flush=True)
-        barrier()
 
+    # wait for all ranks to join before destroy
+    barrier()
     dist.destroy_process_group()
 
 
